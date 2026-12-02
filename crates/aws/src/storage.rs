@@ -9,8 +9,8 @@ use bytes::Bytes;
 use deltalake_core::logstore::object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use deltalake_core::logstore::object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreScheme, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    Result as ObjectStoreResult, path::Path,
+    ObjectStoreExt as _, ObjectStoreScheme, PutMode, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as ObjectStoreResult, path::Path,
 };
 use deltalake_core::logstore::{
     ObjectStoreFactory, ObjectStoreRef, StorageConfig, client_options_from_certificate,
@@ -94,11 +94,7 @@ fn aws_storage_handler(
     // unless explicitly passing a locking provider key or allow_unsafe_rename. Then we will pass it to the old S3StorageBackend.
     if s3_options.locking_provider.as_deref() == Some("dynamodb") || s3_options.allow_unsafe_rename
     {
-        let store = S3StorageBackend::try_new(
-            Arc::new(store),
-            Some("dynamodb") == s3_options.locking_provider.as_deref()
-                || s3_options.allow_unsafe_rename,
-        )?;
+        let store = S3StorageBackend::try_new(Arc::new(store), s3_options.allow_unsafe_rename)?;
         Ok(Arc::new(store))
     } else {
         Ok(Arc::new(store))
@@ -136,7 +132,7 @@ pub struct S3StorageOptions {
     /// Locking provider to use (e.g., "dynamodb")
     #[builder(default, setter(strip_option, into))]
     pub locking_provider: Option<String>,
-    /// Allow unsafe rename operations
+    /// Emulate create-only PUTs with HEAD followed by PUT; requires an exclusive single writer.
     #[builder(default = false)]
     pub allow_unsafe_rename: bool,
 }
@@ -192,7 +188,7 @@ where
 /// An S3 implementation of the [ObjectStore] trait
 pub struct S3StorageBackend {
     inner: ObjectStoreRef,
-    /// Whether allowed to performance rename_if_not_exist as rename
+    /// Whether create-only PUTs may use non-atomic HEAD-then-PUT.
     allow_unsafe_rename: bool,
 }
 
@@ -211,6 +207,12 @@ impl S3StorageBackend {
     ///
     /// Options are described in [constants].
     pub fn try_new(storage: ObjectStoreRef, allow_unsafe_rename: bool) -> ObjectStoreResult<Self> {
+        if allow_unsafe_rename {
+            warn!(
+                "AWS_S3_ALLOW_UNSAFE_RENAME is enabled: create-only PUTs use non-atomic \
+                 HEAD-then-PUT; enforce one writer per table, including maintenance jobs"
+            );
+        }
         Ok(Self {
             inner: storage,
             allow_unsafe_rename,
@@ -234,8 +236,21 @@ impl ObjectStore for S3StorageBackend {
         &self,
         location: &Path,
         bytes: PutPayload,
-        options: PutOptions,
+        mut options: PutOptions,
     ) -> ObjectStoreResult<PutResult> {
+        if self.allow_unsafe_rename && matches!(options.mode, PutMode::Create) {
+            match self.inner.head(location).await {
+                Ok(_) => {
+                    return Err(object_store::Error::AlreadyExists {
+                        path: location.to_string(),
+                        source: "object already exists".into(),
+                    });
+                }
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(err) => return Err(err),
+            }
+            options.mode = PutMode::Overwrite;
+        }
         self.inner.put_opts(location, bytes, options).await
     }
 
@@ -361,9 +376,139 @@ mod tests {
 
     use crate::constants;
     use deltalake_core::ObjectStoreError;
-    use object_store::ObjectStoreExt as _;
     use object_store::memory::InMemory;
     use serial_test::serial;
+
+    #[derive(Debug, Default)]
+    struct NonConditionalStore {
+        inner: InMemory,
+        deny_head: bool,
+    }
+
+    impl std::fmt::Display for NonConditionalStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "NonConditionalStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for NonConditionalStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            bytes: PutPayload,
+            options: PutOptions,
+        ) -> ObjectStoreResult<PutResult> {
+            if matches!(options.mode, object_store::PutMode::Create) {
+                return Err(ObjectStoreError::NotSupported {
+                    source: "conditional PUT is unavailable".into(),
+                });
+            }
+            self.inner.put_opts(location, bytes, options).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            options: PutMultipartOptions,
+        ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, options).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> ObjectStoreResult<GetResult> {
+            if options.head && self.deny_head {
+                return Err(ObjectStoreError::Generic {
+                    store: "NonConditionalStore",
+                    source: "HEAD failed".into(),
+                });
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, ObjectStoreResult<Path>>,
+        ) -> BoxStream<'static, ObjectStoreResult<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> ObjectStoreResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> ObjectStoreResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn unsafe_create_requires_opt_in_and_preserves_existing_object() {
+        let path = Path::from("_delta_log/00000000000000000001.json");
+        for enabled in [false, true] {
+            let backend =
+                S3StorageBackend::try_new(Arc::new(NonConditionalStore::default()), enabled)
+                    .unwrap();
+            let create = || PutOptions {
+                mode: object_store::PutMode::Create,
+                ..Default::default()
+            };
+
+            let result = backend.put_opts(&path, "first".into(), create()).await;
+            if !enabled {
+                assert!(matches!(result, Err(ObjectStoreError::NotSupported { .. })));
+                continue;
+            }
+            result.unwrap();
+
+            let err = backend
+                .put_opts(&path, "second".into(), create())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ObjectStoreError::AlreadyExists { .. }));
+            let bytes = backend.get(&path).await.unwrap().bytes().await.unwrap();
+            assert_eq!(bytes.as_ref(), b"first");
+        }
+    }
+
+    #[tokio::test]
+    async fn unsafe_create_propagates_head_errors_without_writing() {
+        let store = Arc::new(NonConditionalStore {
+            deny_head: true,
+            ..Default::default()
+        });
+        let backend = S3StorageBackend::try_new(store.clone(), true).unwrap();
+        let path = Path::from("_delta_log/00000000000000000001.json");
+        let options = PutOptions {
+            mode: object_store::PutMode::Create,
+            ..Default::default()
+        };
+
+        let err = backend
+            .put_opts(&path, "commit".into(), options)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ObjectStoreError::Generic { .. }));
+        assert!(matches!(
+            store.inner.head(&path).await,
+            Err(ObjectStoreError::NotFound { .. })
+        ));
+    }
 
     struct ScopedEnv {
         vars: HashMap<std::ffi::OsString, std::ffi::OsString>,

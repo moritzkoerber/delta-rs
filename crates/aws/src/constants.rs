@@ -97,7 +97,10 @@ pub const AWS_ROLE_SESSION_NAME: &str = "AWS_ROLE_SESSION_NAME";
 pub const AWS_ALLOW_HTTP: &str = "AWS_ALLOW_HTTP";
 
 /// If set to "true", allows creating commits without concurrent writer protection.
-/// Only safe if there is one writer to a given table.
+/// Create-only PUTs are emulated with HEAD followed by an ordinary PUT, without
+/// conditional request headers. Existing objects are rejected, but the check and
+/// write are not atomic. Only safe if there is one writer to a given table,
+/// including compaction and other maintenance jobs.
 pub const AWS_S3_ALLOW_UNSAFE_RENAME: &str = "AWS_S3_ALLOW_UNSAFE_RENAME";
 
 /// If set to "true", disables the imds client
